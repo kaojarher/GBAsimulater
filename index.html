@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0f1016">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<title>GBA 響應式模擬器</title>
+<title>GBA / GB 響應式模擬器</title>
 <style>
 :root{--bg:#0f1016;--panel:#191b26;--panel2:#222536;--line:#2c3045;--text:#eceef7;--muted:#8d92aa;--accent:#7c6cff;--accent2:#ff5d8f}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -40,6 +40,7 @@ body.fps #hud{display:block}
 #left{grid-area:left}#right{grid-area:right}
 body.no-touch .zone{display:none}
 body.no-touch #main{grid-template-rows:minmax(0,1fr);grid-template-areas:"stage stage"}
+body.gbmode .shoulder{visibility:hidden}
 .shoulder{width:min(34vw,140px);height:38px;border-radius:12px 12px 6px 6px;border:0;background:linear-gradient(#444866,#2c2f47);color:#cfd3ef;font:700 15px system-ui;box-shadow:0 3px 0 #14162a;touch-action:none}
 .pill{width:min(26vw,100px);height:30px;border-radius:15px;border:0;background:#2a2d44;color:#aab0d4;font:700 11px system-ui;letter-spacing:1px;box-shadow:0 2px 0 #14162a;transform:rotate(-18deg);touch-action:none}
 .btn.on{background:var(--accent)!important;color:#fff;transform:translateY(2px) rotate(var(--rot,0deg))}
@@ -86,7 +87,7 @@ kbd{background:var(--panel2);border:1px solid var(--line);border-radius:5px;padd
 <body class="no-touch">
 <div id="app">
   <header id="bar">
-    <h1>GBA<span>.</span> <small>響應式模擬器</small></h1>
+    <h1>GBA<span>.</span> <small>GBA · GB · GBC 響應式模擬器</small></h1>
     <div id="romName">尚未載入遊戲</div>
     <div class="tb">
       <button class="ib primary" id="btnLoad" title="載入 ROM">📂<span class="lbl">載入 ROM</span></button>
@@ -102,8 +103,8 @@ kbd{background:var(--panel2);border:1px solid var(--line);border-radius:5px;padd
       <div id="screenWrap">
         <canvas id="screen" width="240" height="160"></canvas>
         <div id="overlay">
-          <h2>拖曳 .gba / .zip 到這裡</h2>
-          <p>或點下方按鈕選擇 ROM。模擬器以內建 HLE BIOS 運行,不需要 BIOS 檔;存檔會自動保存在瀏覽器中。</p>
+          <h2>拖曳 .gba / .gb / .gbc / .zip 到這裡</h2>
+          <p>或點下方按鈕選擇 ROM。支援 Game Boy Advance、Game Boy、Game Boy Color,自動判斷格式,不需要 BIOS 檔;存檔會自動保存在瀏覽器中。</p>
           <button class="ib primary" id="btnLoad2" style="font-size:15px;padding:10px 20px">📂 選擇 ROM</button>
         </div>
         <div id="pauseTag">已暫停</div>
@@ -161,7 +162,7 @@ kbd{background:var(--panel2);border:1px solid var(--line);border-radius:5px;padd
   </div>
 </dialog>
 
-<input type="file" id="romFile" accept=".gba,.agb,.bin,.zip" hidden>
+<input type="file" id="romFile" accept=".gba,.agb,.gb,.gbc,.cgb,.bin,.zip" hidden>
 <input type="file" id="savFile" accept=".sav,.srm,.sa1,.eep,.fla" hidden>
 <div id="toast"></div>
 <div id="dropMask">放開以載入 ROM</div>
@@ -1669,6 +1670,695 @@ GBA.prototype.loadState = function (u8) {
 };
 
 
+/* ============ Game Boy / Game Boy Color core ============ */
+const GB_CYC = new Uint8Array([
+  1,3,2,2,1,1,2,1,5,2,2,2,1,1,2,1, 1,3,2,2,1,1,2,1,3,2,2,2,1,1,2,1,
+  2,3,2,2,1,1,2,1,2,2,2,2,1,1,2,1, 2,3,2,2,3,3,3,1,2,2,2,2,1,1,2,1]
+  .concat(Array.from({ length: 128 }, (_, i) => { const op = 0x40 + i; if (op === 0x76) return 1; if (op < 0x80) return ((op & 7) === 6 || ((op >> 3) & 7) === 6) ? 2 : 1; return (op & 7) === 6 ? 2 : 1; }))
+  .concat([2,3,3,4,3,4,2,4,2,4,3,1,3,6,2,4, 2,3,3,1,3,4,2,4,2,4,3,1,3,1,2,4,
+           3,3,2,1,1,4,2,4,4,1,4,1,1,1,2,4, 3,3,2,1,1,4,2,4,3,2,4,1,1,1,2,4]));
+const GB_PAL = [0xFFD0F8E0, 0xFF70C088, 0xFF566834, 0xFF201808];   // ABGR of classic DMG greens
+const GB_DUTY = [0x01, 0x81, 0x87, 0x7E];
+
+class GB {
+  constructor() {
+    this.isGB = true; this.W = 160; this.H = 144;
+    this.fb = new Uint32Array(160 * 144).fill(0xFFFFFFFF);
+    this.vram = new Uint8Array(0x4000); this.wram = new Uint8Array(0x8000);
+    this.oam = new Uint8Array(0xA0); this.hram = new Uint8Array(0x80); this.io = new Uint8Array(0x80);
+    this.rom = new Uint8Array(0x8000); this.romLen = 0; this.romMask = 1;
+    this.ram = new Uint8Array(0x20000); this.ramSize = 0;
+    this.bgPal = new Uint8Array(64); this.obPal = new Uint8Array(64);
+    this.bgCol = new Uint32Array(32); this.obCol = new Uint32Array(32);
+    this.bgIdx = new Uint8Array(160); this.bgPri = new Uint8Array(160); this.drawn = new Uint8Array(160);
+    this.R = new Uint8Array(8);
+    this.audioBuf = new Float32Array(32768); this.aw = 0; this.ar = 0;
+    this.saveDirty = false; this.skipRender = false; this.keys = 0; this.serial = '';
+    this.mbc = 0; this.cgb = false; this.rtcStart = 0; this.rtcBattery = false;
+    this.reset();
+  }
+
+  loadRom(u8) {
+    this.romLen = u8.length;
+    let size = 0x8000; while (size < u8.length) size <<= 1;
+    this.rom = new Uint8Array(size).fill(0xFF); this.rom.set(u8);
+    this.romMask = (size >> 14) - 1;
+    const t = u8[0x147];
+    this.mbc = (t >= 1 && t <= 3) ? 1 : (t === 5 || t === 6) ? 2 : (t >= 0x0F && t <= 0x13) ? 3 : (t >= 0x19 && t <= 0x1E) ? 5 : 0;
+    this.rtcBattery = (t === 0x0F || t === 0x10);
+    this.ramSize = this.mbc === 2 ? 512 : [0, 0x800, 0x2000, 0x8000, 0x20000, 0x10000][u8[0x149]] || 0;
+    if (this.mbc === 3 && !this.ramSize) this.ramSize = 0x2000;
+    this.cgb = (u8[0x143] & 0x80) !== 0;
+    this.ram.fill(0); this.rtcStart = Date.now();
+    this.reset();
+  }
+
+  romInfo() {
+    let t = ''; for (let i = 0x134; i < 0x143; i++) { const c = this.rom[i]; if (c >= 32 && c < 127) t += String.fromCharCode(c); }
+    return { title: t.trim(), code: this.cgb ? 'GBC' : 'GB', id: 'gb_' + t.trim() + '_' + this.romLen + '_' + this.rom[0x14E].toString(16) + this.rom[0x14F].toString(16) };
+  }
+
+  reset() {
+    this.vram.fill(0); this.wram.fill(0); this.oam.fill(0); this.hram.fill(0); this.io.fill(0);
+    this.bgPal.fill(0xFF); this.obPal.fill(0xFF);
+    const R = this.R; R.fill(0);
+    if (this.cgb) { R[7] = 0x11; this.F = 0x80; R[0] = 0; R[1] = 0; R[2] = 0xFF; R[3] = 0x56; R[4] = 0; R[5] = 0x0D; }
+    else { R[7] = 0x01; this.F = 0xB0; R[0] = 0; R[1] = 0x13; R[2] = 0; R[3] = 0xD8; R[4] = 0x01; R[5] = 0x4D; }
+    this.sp = 0xFFFE; this.pc = 0x0100; this.ime = 0; this.eiPending = 0; this.halted = false; this.haltBug = false;
+    this.IF = 0xE1; this.div = 0; this.tima = 0; this.tma = 0; this.tac = 0; this.dbl = 0; this.speedArm = 0;
+    this.io[0x40] = 0x91; this.io[0x47] = 0xFC; this.io[0x48] = 0xFF; this.io[0x49] = 0xFF; this.io[0x41] = 0x85;
+    this.lcdOn = true; this.mode = 1; this.dot = 0; this.ly = 0; this.lycFlag = false; this.statLine = false; this.wlc = 0; this.frameReady = false;
+    this.sel = 0x30; this.vbank = 0; this.wbank = 1; this.hdmaActive = false; this.hdmaLen = 0; this.hdmaSrc = 0; this.hdmaDst = 0;
+    this.rom0 = 0; this.rom1 = 0x4000; this.ramBank = 0; this.ramEn = false; this.b1 = 1; this.b2 = 0; this.m1mode = 0; this.b5 = 1;
+    this.rtcSel = 0; this.rtcLatch = [0, 0, 0, 0, 0]; this.latchState = 0;
+    for (let i = 0; i < 32; i++) { this.bgCol[i] = 0xFFFFFFFF; this.obCol[i] = 0xFFFFFFFF; }
+    this.bcps = 0; this.ocps = 0;
+    this.apuReset(); this.fb.fill(0xFFFFFFFF);
+    this.updRom();
+  }
+
+  /* ---------- MBC ---------- */
+  updRom() {
+    const m = this.romMask;
+    switch (this.mbc) {
+      case 1: this.rom1 = ((((this.b2 << 5) | this.b1) & m) << 14); this.rom0 = this.m1mode ? (((this.b2 << 5) & m) << 14) : 0; this.ramBank = this.m1mode ? this.b2 : 0; break;
+      case 2: this.rom1 = ((this.b1 & m) << 14); break;
+      case 3: this.rom1 = ((this.b1 & m) << 14); break;
+      case 5: this.rom1 = ((this.b5 & m) << 14); break;
+      default: this.rom1 = 0x4000 & (this.rom.length - 1);
+    }
+  }
+  rtcNow() {
+    const t = Math.floor((Date.now() - this.rtcStart) / 1000);
+    const days = Math.floor(t / 86400);
+    return [t % 60, Math.floor(t / 60) % 60, Math.floor(t / 3600) % 24, days & 255, ((days >> 8) & 1) | (days > 511 ? 0x80 : 0)];
+  }
+  rtcSet(sel, v) {
+    const c = this.rtcNow(); c[sel - 8] = v;
+    const days = c[3] | ((c[4] & 1) << 8);
+    this.rtcStart = Date.now() - (c[0] + c[1] * 60 + c[2] * 3600 + days * 86400) * 1000;
+  }
+  ramRead(a) {
+    if (this.mbc === 2) return this.ramEn ? (this.ram[a & 0x1FF] & 0xF) | 0xF0 : 0xFF;
+    if (!this.ramEn) return 0xFF;
+    if (this.mbc === 3 && this.rtcSel >= 8) return this.rtcLatch[this.rtcSel - 8];
+    if (!this.ramSize) return 0xFF;
+    return this.ram[((this.ramBank << 13) + (a & 0x1FFF)) % this.ramSize];
+  }
+  ramWrite(a, v) {
+    if (!this.ramEn) return;
+    if (this.mbc === 2) { this.ram[a & 0x1FF] = v & 0xF; this.saveDirty = true; return; }
+    if (this.mbc === 3 && this.rtcSel >= 8) { this.rtcSet(this.rtcSel, v); this.saveDirty = true; return; }
+    if (!this.ramSize) return;
+    this.ram[((this.ramBank << 13) + (a & 0x1FFF)) % this.ramSize] = v; this.saveDirty = true;
+  }
+  mbcWrite(a, v) {
+    switch (this.mbc) {
+      case 1:
+        if (a < 0x2000) this.ramEn = (v & 0xF) === 0xA;
+        else if (a < 0x4000) { this.b1 = (v & 0x1F) || 1; }
+        else if (a < 0x6000) this.b2 = v & 3;
+        else this.m1mode = v & 1;
+        break;
+      case 2:
+        if (a < 0x4000) { if (a & 0x100) this.b1 = (v & 0xF) || 1; else this.ramEn = (v & 0xF) === 0xA; }
+        break;
+      case 3:
+        if (a < 0x2000) this.ramEn = (v & 0xF) === 0xA;
+        else if (a < 0x4000) this.b1 = (v & 0x7F) || 1;
+        else if (a < 0x6000) { if (v < 4) { this.ramBank = v; this.rtcSel = 0; } else if (v >= 8 && v <= 0xC) this.rtcSel = v; }
+        else { if (this.latchState === 0 && v === 0) this.latchState = 1; else if (this.latchState === 1 && v === 1) { this.rtcLatch = this.rtcNow(); this.latchState = 0; } else this.latchState = 0; }
+        break;
+      case 5:
+        if (a < 0x2000) this.ramEn = (v & 0xF) === 0xA;
+        else if (a < 0x3000) this.b5 = (this.b5 & 0x100) | v;
+        else if (a < 0x4000) this.b5 = (this.b5 & 0xFF) | ((v & 1) << 8);
+        else if (a < 0x6000) this.ramBank = v & 0xF;
+        break;
+    }
+    this.updRom();
+  }
+
+  /* ---------- memory ---------- */
+  rb(a) {
+    switch (a >> 12) {
+      case 0: case 1: case 2: case 3: return this.rom[this.rom0 + a];
+      case 4: case 5: case 6: case 7: return this.rom[this.rom1 + (a - 0x4000)];
+      case 8: case 9: return this.vram[(this.vbank << 13) + (a & 0x1FFF)];
+      case 10: case 11: return this.ramRead(a);
+      case 12: case 14: return this.wram[a & 0xFFF];
+      case 13: return this.wram[(this.wbank << 12) + (a & 0xFFF)];
+      default:
+        if (a < 0xFE00) return this.wram[(a < 0xF000 ? 0 : this.wbank << 12) + (a & 0xFFF)];
+        if (a < 0xFEA0) return this.oam[a - 0xFE00];
+        if (a < 0xFF00) return 0xFF;
+        if (a < 0xFF80) return this.ioRead(a & 0x7F);
+        if (a === 0xFFFF) return this.hram[0x7F];
+        return this.hram[a & 0x7F];
+    }
+  }
+  wb(a, v) {
+    switch (a >> 12) {
+      case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: this.mbcWrite(a, v); return;
+      case 8: case 9: this.vram[(this.vbank << 13) + (a & 0x1FFF)] = v; return;
+      case 10: case 11: this.ramWrite(a, v); return;
+      case 12: case 14: this.wram[a & 0xFFF] = v; return;
+      case 13: this.wram[(this.wbank << 12) + (a & 0xFFF)] = v; return;
+      default:
+        if (a < 0xFE00) { this.wram[(a < 0xF000 ? 0 : this.wbank << 12) + (a & 0xFFF)] = v; return; }
+        if (a < 0xFEA0) { this.oam[a - 0xFE00] = v; return; }
+        if (a < 0xFF00) return;
+        if (a < 0xFF80) { this.ioWrite(a & 0x7F, v); return; }
+        this.hram[a & 0x7F] = v;
+    }
+  }
+  ioRead(o) {
+    const io = this.io;
+    switch (o) {
+      case 0x00: {
+        let r = 0xCF | this.sel;
+        const k = this.keys;
+        if (!(this.sel & 0x10)) r &= ~((k >> 4) & 0xF);
+        if (!(this.sel & 0x20)) r &= ~(k & 0xF);
+        return r;
+      }
+      case 0x01: return io[1];
+      case 0x04: return (this.div >> 8) & 0xFF;
+      case 0x05: return this.tima;
+      case 0x06: return this.tma;
+      case 0x07: return this.tac | 0xF8;
+      case 0x0F: return this.IF | 0xE0;
+      case 0x26: return 0x70 | (io[0x26] & 0x80) | (this.sq[0].on ? 1 : 0) | (this.sq[1].on ? 2 : 0) | (this.wv.on ? 4 : 0) | (this.ns.on ? 8 : 0);
+      case 0x41: return 0x80 | (io[0x41] & 0x78) | (this.lycFlag ? 4 : 0) | (this.lcdOn ? this.mode : 0);
+      case 0x44: return this.ly;
+      case 0x4D: return this.cgb ? (this.dbl << 7) | 0x7E | this.speedArm : 0xFF;
+      case 0x4F: return this.cgb ? 0xFE | this.vbank : 0xFF;
+      case 0x55: return this.cgb ? (this.hdmaActive ? (this.hdmaLen - 1) & 0x7F : 0xFF) : 0xFF;
+      case 0x68: return this.cgb ? this.bcps | 0x40 : 0xFF;
+      case 0x69: return this.cgb ? this.bgPal[this.bcps & 0x3F] : 0xFF;
+      case 0x6A: return this.cgb ? this.ocps | 0x40 : 0xFF;
+      case 0x6B: return this.cgb ? this.obPal[this.ocps & 0x3F] : 0xFF;
+      case 0x70: return this.cgb ? 0xF8 | this.wbank : 0xFF;
+    }
+    if (o >= 0x30 && o < 0x40) return this.waveRam[o - 0x30];
+    if (o >= 0x10 && o < 0x40) return io[o] | GB_NRMASK[o - 0x10];
+    return io[o];
+  }
+  ioWrite(o, v) {
+    const io = this.io;
+    switch (o) {
+      case 0x00: this.sel = v & 0x30; return;
+      case 0x01: io[1] = v; return;
+      case 0x02:
+        io[2] = v;
+        if ((v & 0x81) === 0x81) { this.serial += String.fromCharCode(io[1]); io[2] = v & 0x7F; this.IF |= 8; }
+        return;
+      case 0x04: this.div = 0; return;
+      case 0x05: this.tima = v; return;
+      case 0x06: this.tma = v; return;
+      case 0x07: this.tac = v & 7; return;
+      case 0x0F: this.IF = v & 0x1F; return;
+      case 0x40: {
+        const was = io[0x40] & 0x80; io[0x40] = v;
+        if (was && !(v & 0x80)) { this.lcdOn = false; this.ly = 0; this.mode = 0; this.dot = 0; this.wlc = 0; this.lycFlag = false; this.statLine = false; this.fb.fill(GB_PAL[0]); }
+        else if (!was && (v & 0x80)) { this.lcdOn = true; this.mode = 2; this.dot = 0; this.ly = 0; this.wlc = 0; this.lycCheck(); this.statUpdate(); }
+        return;
+      }
+      case 0x41: io[0x41] = v & 0x78; this.statUpdate(); return;
+      case 0x44: return;
+      case 0x45: io[0x45] = v; this.lycCheck(); this.statUpdate(); return;
+      case 0x46: { const s = v << 8; for (let i = 0; i < 0xA0; i++) this.oam[i] = this.rb(s + i); io[0x46] = v; return; }
+      case 0x4D: if (this.cgb) this.speedArm = v & 1; return;
+      case 0x4F: if (this.cgb) this.vbank = v & 1; return;
+      case 0x51: io[0x51] = v; return; case 0x52: io[0x52] = v & 0xF0; return;
+      case 0x53: io[0x53] = v & 0x1F; return; case 0x54: io[0x54] = v & 0xF0; return;
+      case 0x55: if (this.cgb) this.hdmaWrite(v); return;
+      case 0x68: this.bcps = v & 0xBF; return;
+      case 0x69: if (this.cgb) { const i = this.bcps & 0x3F; this.bgPal[i] = v; this.updCol(this.bgPal, this.bgCol, i >> 1); if (this.bcps & 0x80) this.bcps = 0x80 | ((i + 1) & 0x3F); } return;
+      case 0x6A: this.ocps = v & 0xBF; return;
+      case 0x6B: if (this.cgb) { const i = this.ocps & 0x3F; this.obPal[i] = v; this.updCol(this.obPal, this.obCol, i >> 1); if (this.ocps & 0x80) this.ocps = 0x80 | ((i + 1) & 0x3F); } return;
+      case 0x70: if (this.cgb) this.wbank = (v & 7) || 1; return;
+    }
+    if (o >= 0x10 && o < 0x40) { this.apuWrite(o, v); return; }
+    io[o] = v;
+  }
+  updCol(pal, col, i) {
+    const c = pal[i * 2] | (pal[i * 2 + 1] << 8);
+    let r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
+    r = (r << 3) | (r >> 2); g = (g << 3) | (g >> 2); b = (b << 3) | (b >> 2);
+    col[i] = (0xFF000000 | (b << 16) | (g << 8) | r) >>> 0;
+  }
+  hdmaWrite(v) {
+    if (this.hdmaActive && !(v & 0x80)) { this.hdmaActive = false; return; }
+    const io = this.io;
+    this.hdmaSrc = ((io[0x51] << 8) | io[0x52]) & 0xFFF0; this.hdmaDst = 0x8000 | (((io[0x53] << 8) | io[0x54]) & 0x1FF0);
+    this.hdmaLen = (v & 0x7F) + 1;
+    if (v & 0x80) this.hdmaActive = true;
+    else { while (this.hdmaLen > 0) this.hdmaBlock(); }
+  }
+  hdmaBlock() {
+    for (let i = 0; i < 16; i++) this.wb(this.hdmaDst + i, this.rb(this.hdmaSrc + i));
+    this.hdmaSrc = (this.hdmaSrc + 16) & 0xFFFF; this.hdmaDst = 0x8000 | ((this.hdmaDst + 16) & 0x1FFF); this.hdmaLen--;
+    if (this.hdmaLen <= 0) this.hdmaActive = false;
+  }
+
+  setKeys(mask) {
+    const m = mask & 0xFF, newly = m & ~this.keys; this.keys = m;
+    if (newly) { const sel = this.sel; if ((!(sel & 0x10) && (newly >> 4)) || (!(sel & 0x20) && (newly & 0xF))) this.IF |= 0x10; }
+  }
+
+  /* ---------- CPU ---------- */
+  hl() { return (this.R[4] << 8) | this.R[5]; }
+  get16(i) { const R = this.R; switch (i) { case 0: return (R[0] << 8) | R[1]; case 1: return (R[2] << 8) | R[3]; case 2: return (R[4] << 8) | R[5]; default: return this.sp; } }
+  set16(i, v) { const R = this.R; v &= 0xFFFF; switch (i) { case 0: R[0] = v >> 8; R[1] = v & 255; break; case 1: R[2] = v >> 8; R[3] = v & 255; break; case 2: R[4] = v >> 8; R[5] = v & 255; break; default: this.sp = v; } }
+  push(v) { this.sp = (this.sp - 2) & 0xFFFF; this.wb(this.sp, v & 255); this.wb((this.sp + 1) & 0xFFFF, v >> 8); }
+  pop() { const v = this.rb(this.sp) | (this.rb((this.sp + 1) & 0xFFFF) << 8); this.sp = (this.sp + 2) & 0xFFFF; return v; }
+  imm8() { const v = this.rb(this.pc); this.pc = (this.pc + 1) & 0xFFFF; return v; }
+  imm16() { const v = this.rb(this.pc) | (this.rb((this.pc + 1) & 0xFFFF) << 8); this.pc = (this.pc + 2) & 0xFFFF; return v; }
+  cc(i) { const F = this.F; return i === 0 ? !(F & 0x80) : i === 1 ? !!(F & 0x80) : i === 2 ? !(F & 0x10) : !!(F & 0x10); }
+
+  alu(op, v) {
+    const R = this.R, a = R[7]; let r, f = 0;
+    switch (op) {
+      case 0: r = a + v; f = ((a & 15) + (v & 15) > 15 ? 0x20 : 0) | (r > 255 ? 0x10 : 0); break;
+      case 1: { const c = (this.F >> 4) & 1; r = a + v + c; f = ((a & 15) + (v & 15) + c > 15 ? 0x20 : 0) | (r > 255 ? 0x10 : 0); break; }
+      case 2: case 7: r = a - v; f = 0x40 | ((a & 15) < (v & 15) ? 0x20 : 0) | (r < 0 ? 0x10 : 0); break;
+      case 3: { const c = (this.F >> 4) & 1; r = a - v - c; f = 0x40 | ((a & 15) < (v & 15) + c ? 0x20 : 0) | (r < 0 ? 0x10 : 0); break; }
+      case 4: r = a & v; f = 0x20; break;
+      case 5: r = a ^ v; break;
+      default: r = a | v;
+    }
+    r &= 255; if (!r) f |= 0x80;
+    if (op !== 7) R[7] = r;
+    this.F = f;
+  }
+
+  service() {
+    const p = this.IF & this.hram[0x7F] & 0x1F;
+    for (let i = 0; i < 5; i++) if (p & (1 << i)) {
+      this.ime = 0; this.IF &= ~(1 << i); this.push(this.pc); this.pc = 0x40 + i * 8; return;
+    }
+  }
+
+  step() {
+    let cy;
+    if (this.ime && (this.IF & this.hram[0x7F] & 0x1F)) { this.halted = false; this.service(); cy = 20; }
+    else if (this.halted) { if (this.IF & this.hram[0x7F] & 0x1F) this.halted = false; cy = 4; }
+    else {
+      cy = this.exec() * 4;
+      if (this.eiPending && --this.eiPending === 0) this.ime = 1;
+    }
+    // timers
+    const od = this.div; this.div = (od + cy) & 0xFFFF;
+    if (this.tac & 4) {
+      const per = [1024, 16, 64, 256][this.tac & 3];
+      let ticks = Math.floor((od + cy) / per) - Math.floor(od / per);
+      while (ticks-- > 0) { if (++this.tima > 255) { this.tima = this.tma; this.IF |= 4; } }
+    }
+    const dc = this.dbl ? cy >> 1 : cy;
+    if (this.lcdOn) this.ppuStep(dc);
+    this.apuAcc += dc;
+    while (this.apuAcc >= 128) { this.apuAcc -= 128; this.genSample(); }
+    return cy;
+  }
+
+  exec() {
+    const R = this.R;
+    const op = this.rb(this.pc);
+    if (this.haltBug) this.haltBug = false; else this.pc = (this.pc + 1) & 0xFFFF;
+    let cy = GB_CYC[op];
+    switch (op >> 6) {
+      case 1: {
+        if (op === 0x76) {
+          if (!this.ime && (this.IF & this.hram[0x7F] & 0x1F)) this.haltBug = true; else this.halted = true;
+          return 1;
+        }
+        const d = (op >> 3) & 7, s = op & 7, v = s === 6 ? this.rb(this.hl()) : R[s];
+        if (d === 6) this.wb(this.hl(), v); else R[d] = v;
+        return cy;
+      }
+      case 2: this.alu((op >> 3) & 7, (op & 7) === 6 ? this.rb(this.hl()) : R[op & 7]); return cy;
+      case 0:
+        switch (op & 7) {
+          case 0:
+            if (op === 0x08) { const a = this.imm16(); this.wb(a, this.sp & 255); this.wb((a + 1) & 0xFFFF, this.sp >> 8); }
+            else if (op === 0x10) { this.imm8(); if (this.cgb && this.speedArm) { this.dbl ^= 1; this.speedArm = 0; this.div = 0; } }
+            else if (op === 0x18) { const e = (this.imm8() << 24) >> 24; this.pc = (this.pc + e) & 0xFFFF; }
+            else if (op >= 0x20) { const e = (this.imm8() << 24) >> 24; if (this.cc((op >> 3) & 3)) { this.pc = (this.pc + e) & 0xFFFF; cy++; } }
+            return cy;
+          case 1: {
+            const i = (op >> 4) & 3;
+            if (op & 8) {
+              const h = this.hl(), v = this.get16(i), r = h + v;
+              this.F = (this.F & 0x80) | (((h & 0xFFF) + (v & 0xFFF)) > 0xFFF ? 0x20 : 0) | (r > 0xFFFF ? 0x10 : 0);
+              this.set16(2, r);
+            } else this.set16(i, this.imm16());
+            return cy;
+          }
+          case 2: {
+            const i = (op >> 4) & 3;
+            let a;
+            if (i === 0) a = this.get16(0); else if (i === 1) a = this.get16(1); else a = this.hl();
+            if (op & 8) R[7] = this.rb(a); else this.wb(a, R[7]);
+            if (i === 2) this.set16(2, a + 1); else if (i === 3) this.set16(2, a - 1);
+            return cy;
+          }
+          case 3: { const i = (op >> 4) & 3; this.set16(i, this.get16(i) + ((op & 8) ? -1 : 1)); return cy; }
+          case 4: {
+            const d = (op >> 3) & 7; const v = d === 6 ? this.rb(this.hl()) : R[d], r = (v + 1) & 255;
+            this.F = (this.F & 0x10) | (r ? 0 : 0x80) | ((v & 15) === 15 ? 0x20 : 0);
+            if (d === 6) this.wb(this.hl(), r); else R[d] = r; return cy;
+          }
+          case 5: {
+            const d = (op >> 3) & 7; const v = d === 6 ? this.rb(this.hl()) : R[d], r = (v - 1) & 255;
+            this.F = (this.F & 0x10) | 0x40 | (r ? 0 : 0x80) | ((v & 15) === 0 ? 0x20 : 0);
+            if (d === 6) this.wb(this.hl(), r); else R[d] = r; return cy;
+          }
+          case 6: { const d = (op >> 3) & 7, v = this.imm8(); if (d === 6) this.wb(this.hl(), v); else R[d] = v; return cy; }
+          default: {
+            const a = R[7], F = this.F;
+            switch ((op >> 3) & 7) {
+              case 0: { const c = a >> 7; R[7] = ((a << 1) | c) & 255; this.F = c ? 0x10 : 0; break; }
+              case 1: { const c = a & 1; R[7] = (a >> 1) | (c << 7); this.F = c ? 0x10 : 0; break; }
+              case 2: { const c = a >> 7; R[7] = ((a << 1) | ((F >> 4) & 1)) & 255; this.F = c ? 0x10 : 0; break; }
+              case 3: { const c = a & 1; R[7] = (a >> 1) | (((F >> 4) & 1) << 7); this.F = c ? 0x10 : 0; break; }
+              case 4: { // DAA
+                let x = a, adj = 0, c = F & 0x10;
+                if (F & 0x40) { if (F & 0x20) adj |= 6; if (c) adj |= 0x60; x = (x - adj) & 255; }
+                else { if ((F & 0x20) || (x & 15) > 9) adj |= 6; if (c || x > 0x99) { adj |= 0x60; c = 0x10; } x = (x + adj) & 255; }
+                R[7] = x; this.F = (x ? 0 : 0x80) | (F & 0x40) | c; break;
+              }
+              case 5: R[7] = a ^ 255; this.F = (F & 0x90) | 0x60; break;
+              case 6: this.F = (F & 0x80) | 0x10; break;
+              default: this.F = (F & 0x80) | ((F & 0x10) ^ 0x10);
+            }
+            return cy;
+          }
+        }
+      default: // 3
+        switch (op & 7) {
+          case 0:
+            if (op < 0xE0) { if (this.cc((op >> 3) & 3)) { this.pc = this.pop(); cy += 3; } }
+            else if (op === 0xE0) this.wb(0xFF00 | this.imm8(), R[7]);
+            else if (op === 0xF0) R[7] = this.rb(0xFF00 | this.imm8());
+            else {
+              const e = (this.imm8() << 24) >> 24, sp = this.sp, u = e & 255;
+              const f = (((sp & 15) + (u & 15)) > 15 ? 0x20 : 0) | (((sp & 255) + u) > 255 ? 0x10 : 0);
+              if (op === 0xE8) this.sp = (sp + e) & 0xFFFF; else this.set16(2, sp + e);
+              this.F = f;
+            }
+            return cy;
+          case 1:
+            if (!(op & 8)) { const v = this.pop(); const i = (op >> 4) & 3; if (i === 3) { this.F = v & 0xF0; R[7] = v >> 8; } else this.set16(i, v); }
+            else if (op === 0xC9) this.pc = this.pop();
+            else if (op === 0xD9) { this.pc = this.pop(); this.ime = 1; }
+            else if (op === 0xE9) this.pc = this.hl();
+            else this.sp = this.hl();
+            return cy;
+          case 2:
+            if (op < 0xE0) { const a = this.imm16(); if (this.cc((op >> 3) & 3)) { this.pc = a; cy++; } }
+            else if (op === 0xE2) this.wb(0xFF00 | R[1], R[7]);
+            else if (op === 0xF2) R[7] = this.rb(0xFF00 | R[1]);
+            else if (op === 0xEA) this.wb(this.imm16(), R[7]);
+            else if (op === 0xFA) R[7] = this.rb(this.imm16());
+            return cy;
+          case 3:
+            if (op === 0xC3) this.pc = this.imm16();
+            else if (op === 0xCB) return this.cb();
+            else if (op === 0xF3) { this.ime = 0; this.eiPending = 0; }
+            else if (op === 0xFB) { if (!this.ime) this.eiPending = 2; }
+            return cy;
+          case 4:
+            if (op < 0xE0) { const a = this.imm16(); if (this.cc((op >> 3) & 3)) { this.push(this.pc); this.pc = a; cy += 3; } }
+            return cy;
+          case 5:
+            if (!(op & 8)) { const i = (op >> 4) & 3; this.push(i === 3 ? (R[7] << 8) | this.F : this.get16(i)); }
+            else if (op === 0xCD) { const a = this.imm16(); this.push(this.pc); this.pc = a; }
+            return cy;
+          case 6: this.alu((op >> 3) & 7, this.imm8()); return cy;
+          default: this.push(this.pc); this.pc = op & 0x38; return cy;
+        }
+    }
+  }
+
+  cb() {
+    const R = this.R, op = this.imm8(), r = op & 7, hlm = r === 6;
+    let v = hlm ? this.rb(this.hl()) : R[r];
+    const grp = op >> 6, b = (op >> 3) & 7;
+    if (grp === 1) { this.F = (this.F & 0x10) | 0x20 | (((v >> b) & 1) ? 0 : 0x80); return hlm ? 3 : 2; }
+    if (grp === 2) v &= ~(1 << b);
+    else if (grp === 3) v |= 1 << b;
+    else {
+      let c;
+      switch (b) {
+        case 0: c = v >> 7; v = ((v << 1) | c) & 255; break;
+        case 1: c = v & 1; v = (v >> 1) | (c << 7); break;
+        case 2: c = v >> 7; v = ((v << 1) | ((this.F >> 4) & 1)) & 255; break;
+        case 3: c = v & 1; v = (v >> 1) | (((this.F >> 4) & 1) << 7); break;
+        case 4: c = v >> 7; v = (v << 1) & 255; break;
+        case 5: c = v & 1; v = (v >> 1) | (v & 0x80); break;
+        case 6: c = 0; v = ((v << 4) | (v >> 4)) & 255; break;
+        default: c = v & 1; v >>= 1;
+      }
+      this.F = (v ? 0 : 0x80) | (c ? 0x10 : 0);
+    }
+    if (hlm) this.wb(this.hl(), v); else R[r] = v;
+    return hlm ? 4 : 2;
+  }
+
+  /* ---------- PPU ---------- */
+  lycCheck() { this.lycFlag = this.ly === this.io[0x45]; }
+  statUpdate() {
+    const s = this.io[0x41], m = this.mode;
+    const line = (m === 0 && (s & 8)) || (m === 1 && (s & 0x10)) || (m === 2 && (s & 0x20)) || (this.lycFlag && (s & 0x40));
+    if (line && !this.statLine) this.IF |= 2;
+    this.statLine = !!line;
+  }
+  ppuStep(c) {
+    this.dot += c;
+    for (;;) {
+      switch (this.mode) {
+        case 2: if (this.dot >= 80) this.mode = 3; else return; break;
+        case 3:
+          if (this.dot >= 252) {
+            this.mode = 0;
+            if (!this.skipRender) this.renderLine(this.ly);
+            if (this.hdmaActive) this.hdmaBlock();
+            this.statUpdate();
+          } else return;
+          break;
+        case 0:
+          if (this.dot >= 456) {
+            this.dot -= 456; this.ly++;
+            if (this.ly === 144) { this.mode = 1; this.IF |= 1; this.frameReady = true; this.wlc = 0; } else this.mode = 2;
+            this.lycCheck(); this.statUpdate();
+          } else return;
+          break;
+        default:
+          if (this.dot >= 456) {
+            this.dot -= 456; this.ly++;
+            if (this.ly > 153) { this.ly = 0; this.mode = 2; }
+            this.lycCheck(); this.statUpdate();
+          } else return;
+      }
+    }
+  }
+
+  layer(mapBase, sy, x0, x1, sx0, lcdc) {
+    const vram = this.vram, cgb = this.cgb, fb = this.fb, base = this.ly * 160, bgIdx = this.bgIdx, bgPri = this.bgPri;
+    const ty = sy >> 3, fy = sy & 7, io = this.io, bgp = io[0x47];
+    const unsig = lcdc & 0x10;
+    let sx = sx0;
+    for (let x = x0; x < x1; x++, sx++) {
+      const px = sx & 255, mi = mapBase + (ty << 5) + (px >> 3), tile = vram[mi];
+      const attr = cgb ? vram[0x2000 + mi] : 0;
+      const row = (attr & 0x40) ? 7 - fy : fy;
+      const td = unsig ? tile * 16 : 0x1000 + (((tile << 24) >> 24) * 16);
+      const a = ((attr & 8) ? 0x2000 : 0) + td + row * 2;
+      const bit = (attr & 0x20) ? (px & 7) : 7 - (px & 7);
+      const ci = ((vram[a] >> bit) & 1) | (((vram[a + 1] >> bit) & 1) << 1);
+      bgIdx[x] = ci; bgPri[x] = (attr & 0x80) ? 1 : 0;
+      fb[base + x] = cgb ? this.bgCol[(attr & 7) * 4 + ci] : GB_PAL[(bgp >> (ci * 2)) & 3];
+    }
+  }
+
+  renderLine(y) {
+    const io = this.io, lcdc = io[0x40], fb = this.fb, base = y * 160, cgb = this.cgb;
+    const bgIdx = this.bgIdx, bgPri = this.bgPri;
+    bgIdx.fill(0); bgPri.fill(0);
+    if (cgb || (lcdc & 1)) this.layer((lcdc & 8) ? 0x1C00 : 0x1800, (y + io[0x42]) & 255, 0, 160, io[0x43], lcdc);
+    else fb.fill(GB_PAL[0], base, base + 160);
+    if ((lcdc & 0x20) && (cgb || (lcdc & 1)) && y >= io[0x4A] && io[0x4B] <= 166) {
+      const wx = io[0x4B] - 7, x0 = wx < 0 ? 0 : wx;
+      if (x0 < 160) { this.layer((lcdc & 0x40) ? 0x1C00 : 0x1800, this.wlc, x0, 160, x0 - wx, lcdc); this.wlc++; }
+    }
+    if (!(lcdc & 2)) return;
+    const h = (lcdc & 4) ? 16 : 8, oam = this.oam, vram = this.vram, drawn = this.drawn;
+    const list = [];
+    for (let i = 0; i < 40 && list.length < 10; i++) { const sy = oam[i * 4] - 16; if (y >= sy && y < sy + h) list.push(i); }
+    if (!list.length) return;
+    if (!cgb) list.sort((a, b) => (oam[a * 4 + 1] - oam[b * 4 + 1]) || (a - b));
+    drawn.fill(0);
+    const obp0 = io[0x48], obp1 = io[0x49];
+    for (const i of list) {
+      const sy = oam[i * 4] - 16, sx = oam[i * 4 + 1] - 8, fl = oam[i * 4 + 3];
+      let tile = oam[i * 4 + 2], row = y - sy;
+      if (fl & 0x40) row = h - 1 - row;
+      if (h === 16) { tile &= 0xFE; if (row >= 8) { tile++; row -= 8; } }
+      const a = ((cgb && (fl & 8)) ? 0x2000 : 0) + tile * 16 + row * 2, lo = vram[a], hi = vram[a + 1];
+      const pal = (fl & 0x10) ? obp1 : obp0;
+      for (let p = 0; p < 8; p++) {
+        const x = sx + p; if (x < 0 || x >= 160 || drawn[x]) continue;
+        const bit = (fl & 0x20) ? p : 7 - p, ci = ((lo >> bit) & 1) | (((hi >> bit) & 1) << 1);
+        if (!ci) continue;
+        drawn[x] = 1;
+        if (cgb) { if ((lcdc & 1) && bgIdx[x] && ((fl & 0x80) || bgPri[x])) continue; fb[base + x] = this.obCol[(fl & 7) * 4 + ci]; }
+        else { if ((fl & 0x80) && bgIdx[x]) continue; fb[base + x] = GB_PAL[(pal >> (ci * 2)) & 3]; }
+      }
+    }
+  }
+
+  runFrame() {
+    let cyc = 0; this.frameReady = false;
+    while (cyc < 70224 * 2) { cyc += this.step(); if (this.frameReady) break; }
+    if (!this.lcdOn) { /* LCD off: keep screen blank */ }
+  }
+
+  /* ---------- APU ---------- */
+  apuReset() {
+    this.waveRam = this.waveRam || new Uint8Array(16);
+    const sq = () => ({ on: false, duty: 0, len: 0, lenEn: 0, vol: 0, initVol: 0, envUp: 0, envPace: 0, envT: 0, freq: 0, ph: 0, swPace: 0, swDir: 0, swShift: 0, swT: 0, shadow: 0, swOn: false, dac: false });
+    this.sq = [sq(), sq()];
+    this.wv = { on: false, dac: 0, len: 0, lenEn: 0, vol: 0, freq: 0, pos: 0 };
+    this.ns = { on: false, len: 0, lenEn: 0, vol: 0, initVol: 0, envUp: 0, envPace: 0, envT: 0, div: 0, width: 0, shift: 0, lfsr: 0x7FFF, acc: 0, dac: false };
+    this.apuAcc = 0; this.fsCnt = 0; this.fsStep = 0; this.dcL = 0; this.dcR = 0; this.pxL = 0; this.pxR = 0;
+    this.aw = 0; this.ar = 0;
+  }
+  apuWrite(o, v) {
+    const io = this.io;
+    if (o >= 0x30) { this.waveRam[o - 0x30] = v; return; }
+    if (o !== 0x26 && !(io[0x26] & 0x80)) return;
+    io[o] = v;
+    const s0 = this.sq[0], s1 = this.sq[1], w = this.wv, n = this.ns;
+    const sqTrig = (s, hasSweep) => {
+      s.on = s.dac; s.vol = s.initVol; s.envT = s.envPace; if (s.len <= 0) s.len = 64;
+      if (hasSweep) { s.shadow = s.freq; s.swT = s.swPace || 8; s.swOn = s.swPace > 0 || s.swShift > 0; }
+    };
+    switch (o) {
+      case 0x10: s0.swShift = v & 7; s0.swDir = (v >> 3) & 1; s0.swPace = (v >> 4) & 7; break;
+      case 0x11: s0.duty = v >> 6; s0.len = 64 - (v & 63); break;
+      case 0x12: s0.initVol = v >> 4; s0.envUp = (v >> 3) & 1; s0.envPace = v & 7; s0.dac = (v & 0xF8) !== 0; if (!s0.dac) s0.on = false; break;
+      case 0x13: s0.freq = (s0.freq & 0x700) | v; break;
+      case 0x14: s0.freq = (s0.freq & 0xFF) | ((v & 7) << 8); s0.lenEn = (v >> 6) & 1; if (v & 0x80) sqTrig(s0, true); break;
+      case 0x16: s1.duty = v >> 6; s1.len = 64 - (v & 63); break;
+      case 0x17: s1.initVol = v >> 4; s1.envUp = (v >> 3) & 1; s1.envPace = v & 7; s1.dac = (v & 0xF8) !== 0; if (!s1.dac) s1.on = false; break;
+      case 0x18: s1.freq = (s1.freq & 0x700) | v; break;
+      case 0x19: s1.freq = (s1.freq & 0xFF) | ((v & 7) << 8); s1.lenEn = (v >> 6) & 1; if (v & 0x80) sqTrig(s1, false); break;
+      case 0x1A: w.dac = v >> 7; if (!w.dac) w.on = false; break;
+      case 0x1B: w.len = 256 - v; break;
+      case 0x1C: w.vol = (v >> 5) & 3; break;
+      case 0x1D: w.freq = (w.freq & 0x700) | v; break;
+      case 0x1E: w.freq = (w.freq & 0xFF) | ((v & 7) << 8); w.lenEn = (v >> 6) & 1; if (v & 0x80) { w.on = w.dac === 1; w.pos = 0; if (w.len <= 0) w.len = 256; } break;
+      case 0x20: n.len = 64 - (v & 63); break;
+      case 0x21: n.initVol = v >> 4; n.envUp = (v >> 3) & 1; n.envPace = v & 7; n.dac = (v & 0xF8) !== 0; if (!n.dac) n.on = false; break;
+      case 0x22: n.shift = v >> 4; n.width = (v >> 3) & 1; n.div = v & 7; break;
+      case 0x23: n.lenEn = (v >> 6) & 1; if (v & 0x80) { n.on = n.dac; n.vol = n.initVol; n.envT = n.envPace; n.lfsr = 0x7FFF; if (n.len <= 0) n.len = 64; } break;
+      case 0x26:
+        io[0x26] = v & 0x80;
+        if (!(v & 0x80)) { for (let i = 0x10; i < 0x26; i++) io[i] = 0; s0.on = s1.on = w.on = n.on = false; s0.dac = s1.dac = n.dac = false; w.dac = 0; }
+        break;
+    }
+  }
+  genSample() {
+    const io = this.io;
+    if (++this.fsCnt >= 64) {
+      this.fsCnt = 0; const st = this.fsStep; this.fsStep = (st + 1) & 7;
+      if ((st & 1) === 0) {
+        for (const c of [this.sq[0], this.sq[1], this.wv, this.ns]) if (c.lenEn && c.len > 0 && --c.len === 0) c.on = false;
+      }
+      if (st === 2 || st === 6) {
+        const s = this.sq[0];
+        if (s.on && s.swOn && --s.swT <= 0) {
+          s.swT = s.swPace || 8;
+          if (s.swPace) { const d = s.shadow >> s.swShift, nf = s.swDir ? s.shadow - d : s.shadow + d; if (nf > 2047) s.on = false; else if (s.swShift) { s.shadow = nf; s.freq = nf; } }
+        }
+      }
+      if (st === 7) {
+        for (const s of [this.sq[0], this.sq[1], this.ns]) {
+          if (!s.on || s.envPace === 0) continue;
+          if (--s.envT <= 0) { s.envT = s.envPace; if (s.envUp) { if (s.vol < 15) s.vol++; } else if (s.vol > 0) s.vol--; }
+        }
+      }
+    }
+    let l = 0, r = 0;
+    if (io[0x26] & 0x80) {
+      let o0 = 0, o1 = 0, o2 = 0, o3 = 0;
+      const s0 = this.sq[0], s1 = this.sq[1], w = this.wv, n = this.ns;
+      if (s0.on) { s0.ph = (s0.ph + 4 / (2048 - s0.freq)) % 1; o0 = ((GB_DUTY[s0.duty] >> ((s0.ph * 8) | 0)) & 1) ? s0.vol / 15 : 0; }
+      if (s1.on) { s1.ph = (s1.ph + 4 / (2048 - s1.freq)) % 1; o1 = ((GB_DUTY[s1.duty] >> ((s1.ph * 8) | 0)) & 1) ? s1.vol / 15 : 0; }
+      if (w.on && w.dac) {
+        w.pos = (w.pos + 64 / (2048 - w.freq)) % 32;
+        const idx = w.pos | 0, byte = this.waveRam[idx >> 1], nib = (idx & 1) ? byte & 15 : byte >> 4;
+        o2 = nib / 15 * [0, 1, 0.5, 0.25][w.vol];
+      }
+      if (n.on) {
+        n.acc += 16 / (n.div ? n.div : 0.5) / (1 << (n.shift + 1));
+        while (n.acc >= 1) { n.acc -= 1; const x = (n.lfsr ^ (n.lfsr >> 1)) & 1; n.lfsr = (n.lfsr >> 1) | (x << 14); if (n.width) n.lfsr = (n.lfsr & ~0x40) | (x << 6); }
+        o3 = (n.lfsr & 1) ? 0 : n.vol / 15;
+      }
+      const pan = io[0x25], vol = io[0x24];
+      if (pan & 1) r += o0; if (pan & 2) r += o1; if (pan & 4) r += o2; if (pan & 8) r += o3;
+      if (pan & 0x10) l += o0; if (pan & 0x20) l += o1; if (pan & 0x40) l += o2; if (pan & 0x80) l += o3;
+      l *= (((vol >> 4) & 7) + 1) / 8 * 0.3; r *= ((vol & 7) + 1) / 8 * 0.3;
+    }
+    const yl = l - this.pxL + 0.998 * this.dcL, yr = r - this.pxR + 0.998 * this.dcR;
+    this.pxL = l; this.pxR = r; this.dcL = yl; this.dcR = yr;
+    const wp = (this.aw & 16383) << 1;
+    this.audioBuf[wp] = yl > 1 ? 1 : yl < -1 ? -1 : yl; this.audioBuf[wp + 1] = yr > 1 ? 1 : yr < -1 ? -1 : yr;
+    this.aw++;
+    if (this.aw - this.ar > 16384) this.ar = this.aw - 8192;
+  }
+
+  /* ---------- saves ---------- */
+  getSave() {
+    const n = this.mbc === 2 ? 512 : this.ramSize;
+    const out = new Uint8Array(n + (this.rtcBattery ? 8 : 0));
+    out.set(this.ram.subarray(0, n));
+    if (this.rtcBattery) new DataView(out.buffer).setFloat64(n, this.rtcStart, true);
+    return out;
+  }
+  loadSave(u8) {
+    const n = this.mbc === 2 ? 512 : this.ramSize;
+    this.ram.set(u8.subarray(0, Math.min(n, u8.length)));
+    if (this.rtcBattery && u8.length >= n + 8) this.rtcStart = new DataView(u8.buffer, u8.byteOffset, u8.byteLength).getFloat64(n, true);
+  }
+  saveState() {
+    const arrs = ['vram', 'wram', 'oam', 'hram', 'io', 'ram', 'bgPal', 'obPal', 'R', 'waveRam'];
+    const sc = ['F', 'sp', 'pc', 'ime', 'eiPending', 'halted', 'haltBug', 'IF', 'div', 'tima', 'tma', 'tac', 'dbl', 'speedArm', 'lcdOn', 'mode', 'dot', 'ly', 'lycFlag', 'statLine', 'wlc', 'sel', 'vbank', 'wbank', 'hdmaActive', 'hdmaLen', 'hdmaSrc', 'hdmaDst', 'rom0', 'rom1', 'ramBank', 'ramEn', 'b1', 'b2', 'm1mode', 'b5', 'rtcSel', 'rtcStart', 'bcps', 'ocps', 'apuAcc', 'fsCnt', 'fsStep', 'keys'];
+    const meta = { sc: {}, sq: this.sq, wv: this.wv, ns: this.ns, arrs: [] };
+    for (const k of sc) meta.sc[k] = this[k];
+    const parts = [];
+    for (const k of arrs) { const a = this[k]; parts.push(new Uint8Array(a.buffer, a.byteOffset, a.byteLength)); meta.arrs.push([k, a.byteLength]); }
+    const mj = new TextEncoder().encode(JSON.stringify(meta));
+    let total = 4 + mj.length; for (const p of parts) total += p.length;
+    const out = new Uint8Array(total); new DataView(out.buffer).setUint32(0, mj.length, true); out.set(mj, 4);
+    let o = 4 + mj.length; for (const p of parts) { out.set(p, o); o += p.length; }
+    return out;
+  }
+  loadState(u8) {
+    const ml = new DataView(u8.buffer, u8.byteOffset, u8.byteLength).getUint32(0, true);
+    const meta = JSON.parse(new TextDecoder().decode(u8.subarray(4, 4 + ml)));
+    let o = 4 + ml;
+    for (const [k, len] of meta.arrs) { const a = this[k], d = new Uint8Array(a.buffer, a.byteOffset, a.byteLength); d.set(u8.subarray(o, o + Math.min(len, d.length))); o += len; }
+    for (const k in meta.sc) this[k] = meta.sc[k];
+    this.sq = meta.sq; this.wv = meta.wv; this.ns = meta.ns;
+    for (let i = 0; i < 32; i++) { this.updCol(this.bgPal, this.bgCol, i); this.updCol(this.obPal, this.obCol, i); }
+    this.aw = 0; this.ar = 0;
+  }
+}
+// bits that always read as 1 in NR registers (0xFF10-0xFF3F)
+const GB_NRMASK = new Uint8Array([0x80,0x3F,0x00,0xFF,0xBF, 0xFF,0x3F,0x00,0xFF,0xBF, 0x7F,0xFF,0x9F,0xFF,0xBF, 0xFF,0xFF,0x00,0x00,0xBF, 0x00,0x00,0x70, 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]);
+
 
 </script>
 <script>
@@ -1676,9 +2366,18 @@ GBA.prototype.loadState = function (u8) {
 'use strict';
 const $ = (s) => document.querySelector(s);
 const canvas = $('#screen'), ctx = canvas.getContext('2d', { alpha: false });
-const gba = new GBA();
-const img = new ImageData(new Uint8ClampedArray(gba.fb.buffer), 240, 160);
-ctx.fillStyle = '#08080d'; ctx.fillRect(0, 0, 240, 160);
+const gba = new GBA(), gb = new GB();
+let emu = gba, img = null, uiReady = false;
+function setEmu(e) {
+  emu = e; const W = e.isGB ? 160 : 240, H = e.isGB ? 144 : 160;
+  canvas.width = W; canvas.height = H;
+  img = new ImageData(new Uint8ClampedArray(e.fb.buffer), W, H);
+  document.body.classList.toggle('gbmode', !!e.isGB);
+  if (uiReady) fit();
+}
+
+
+setEmu(gba); ctx.fillStyle = '#08080d'; ctx.fillRect(0, 0, 240, 160);
 
 /* ---------- settings ---------- */
 const defTouch = matchMedia('(pointer: coarse)').matches || Math.min(innerWidth, innerHeight) < 600;
@@ -1697,6 +2396,7 @@ function applySettings() {
   fit();
 }
 
+uiReady = true;
 /* ---------- toast ---------- */
 let toastT = 0;
 function toast(msg, ms = 2200) {
@@ -1708,9 +2408,10 @@ function toast(msg, ms = 2200) {
 function fit() {
   const st = $('#stage'), w = st.clientWidth - 16, h = st.clientHeight - 16;
   if (w <= 0 || h <= 0) return;
-  let s = Math.min(w / 240, h / 160);
+  const W = emu.isGB ? 160 : 240, H = emu.isGB ? 144 : 160;
+  let s = Math.min(w / W, h / H);
   if (S.int && s >= 1) s = Math.floor(s);
-  canvas.style.width = Math.floor(240 * s) + 'px'; canvas.style.height = Math.floor(160 * s) + 'px';
+  canvas.style.width = Math.floor(W * s) + 'px'; canvas.style.height = Math.floor(H * s) + 'px';
 }
 new ResizeObserver(fit).observe($('#stage'));
 addEventListener('resize', fit); addEventListener('orientationchange', () => setTimeout(fit, 200));
@@ -1727,13 +2428,13 @@ function initAudio() {
   node.onaudioprocess = (e) => {
     const L = e.outputBuffer.getChannelData(0), R = e.outputBuffer.getChannelData(1), n = L.length;
     if (!audioLive) { for (let i = 0; i < n; i++) { lastL *= 0.995; lastR *= 0.995; L[i] = lastL; R[i] = lastR; } return; }
-    const step = 32768 / actx.sampleRate, buf = gba.audioBuf;
-    if (gba.aw - gba.ar > 6000) gba.ar = gba.aw - 2500;
+    const step = 32768 / actx.sampleRate, buf = emu.audioBuf;
+    if (emu.aw - emu.ar > 6000) emu.ar = emu.aw - 2500;
     for (let i = 0; i < n; i++) {
-      if (gba.aw - gba.ar < 2) { L[i] = lastL; R[i] = lastR; continue; }
-      const a = (gba.ar & 16383) << 1, b = ((gba.ar + 1) & 16383) << 1;
+      if (emu.aw - emu.ar < 2) { L[i] = lastL; R[i] = lastR; continue; }
+      const a = (emu.ar & 16383) << 1, b = ((emu.ar + 1) & 16383) << 1;
       lastL = L[i] = buf[a] + (buf[b] - buf[a]) * frac; lastR = R[i] = buf[a + 1] + (buf[b + 1] - buf[a + 1]) * frac;
-      frac += step; while (frac >= 1) { frac -= 1; gba.ar++; }
+      frac += step; while (frac >= 1) { frac -= 1; emu.ar++; }
     }
   };
   node.connect(gainNode); gainNode.connect(actx.destination);
@@ -1753,10 +2454,10 @@ async function unzipRom(u8) {
     if (dv.getUint32(p, true) !== 0x02014b50) break;
     const method = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true), nl = dv.getUint16(p + 28, true), el = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true), off = dv.getUint32(p + 42, true);
     const name = new TextDecoder().decode(u8.subarray(p + 46, p + 46 + nl));
-    if (/\.(gba|agb|bin)$/i.test(name)) { best = { method, csize, off }; break; }
+    if (/\.(gba|agb|gb|gbc|cgb|bin)$/i.test(name)) { best = { method, csize, off }; break; }
     p += 46 + nl + el + cl;
   }
-  if (!best) throw new Error('ZIP 內找不到 .gba 檔');
+  if (!best) throw new Error('ZIP 內找不到 .gba / .gb / .gbc 檔');
   const start = best.off + 30 + dv.getUint16(best.off + 26, true) + dv.getUint16(best.off + 28, true);
   const data = u8.subarray(start, start + best.csize);
   if (best.method === 0) return data.slice();
@@ -1773,24 +2474,27 @@ async function loadFile(file) {
   try {
     let buf = new Uint8Array(await file.arrayBuffer());
     if (buf[0] === 0x50 && buf[1] === 0x4B) buf = await unzipRom(buf);
-    if (buf.length < 0x200) throw new Error('檔案太小,不像是 GBA ROM');
+    if (buf.length < 0x200) throw new Error('檔案太小,不像是 ROM');
     flushSave();
-    gba.loadRom(buf);
-    const info = gba.romInfo(); romId = info.id;
-    try { const s = localStorage.getItem('gba.sav.' + romId); if (s) gba.loadSave(unb64(s)); } catch (e) { }
-    gba.saveDirty = false;
+    const logo = buf.length > 0x108 && buf[0x104] === 0xCE && buf[0x105] === 0xED && buf[0x106] === 0x66 && buf[0x107] === 0x66;
+    const isGB = /\.(gb|gbc|cgb)$/i.test(file.name) || (logo && !(buf[0xB2] === 0x96 && /\.(gba|agb)$/i.test(file.name)));
+    setEmu(isGB ? gb : gba); emu.keys = 0; lastBits = -1;
+    emu.loadRom(buf);
+    const info = emu.romInfo(); romId = info.id;
+    try { const s = localStorage.getItem('gba.sav.' + romId); if (s) emu.loadSave(unb64(s)); } catch (e) { }
+    emu.saveDirty = false;
     loaded = true; paused = false; acc = 0;
     $('#overlay').classList.add('hide'); $('#pauseTag').classList.remove('show');
     romName.textContent = (info.title || file.name) + (info.code ? ' · ' + info.code : '');
-    document.title = (info.title || 'GBA') + ' – GBA 模擬器';
+    document.title = (info.title || 'GBA') + ' – GBA / GB 模擬器';
     ['#btnPause', '#btnReset'].forEach(s => $(s).disabled = false);
     updatePauseBtn(); initAudio();
-    toast(buf[0xB2] === 0x96 ? '已載入:' + (info.title || file.name) : '已載入(標頭檢查碼異常,可能不是標準 ROM)');
+    toast(emu.isGB ? '已載入' + (emu.cgb ? ' Game Boy Color ' : ' Game Boy ') + '遊戲:' + (info.title || file.name) : buf[0xB2] === 0x96 ? '已載入:' + (info.title || file.name) : '已載入(標頭檢查碼異常,可能不是標準 ROM)');
   } catch (err) { toast('載入失敗:' + err.message, 3500); }
 }
 function flushSave() {
-  if (!loaded || !gba.saveDirty) return;
-  try { localStorage.setItem('gba.sav.' + romId, b64(gba.getSave())); gba.saveDirty = false; } catch (e) { toast('存檔寫入失敗(儲存空間不足?)'); }
+  if (!loaded || !emu.saveDirty) return;
+  try { localStorage.setItem('gba.sav.' + romId, b64(emu.getSave())); emu.saveDirty = false; } catch (e) { toast('存檔寫入失敗(儲存空間不足?)'); }
 }
 setInterval(flushSave, 3000);
 addEventListener('pagehide', flushSave);
@@ -1812,7 +2516,7 @@ function updatePauseBtn() {
 }
 function togglePause() { if (!loaded) return; paused = !paused; updatePauseBtn(); }
 $('#btnPause').addEventListener('click', togglePause);
-$('#btnReset').addEventListener('click', () => { if (!loaded) return; flushSave(); gba.reset(); const s = gba.saveDirty; paused = false; updatePauseBtn(); toast('已重新啟動'); });
+$('#btnReset').addEventListener('click', () => { if (!loaded) return; flushSave(); emu.reset(); paused = false; updatePauseBtn(); toast('已重新啟動'); });
 $('#btnMute').addEventListener('click', toggleMute);
 function toggleMute() { S.muted = !S.muted; saveSettings(); applySettings(); }
 function toggleFull() {
@@ -1834,32 +2538,32 @@ for (const [id, k] of [['#optSmooth', 'smooth'], ['#optInt', 'int'], ['#optTouch
 function stateKey() { return 'gba.state.' + romId; }
 function saveState() {
   if (!loaded) return toast('請先載入遊戲');
-  try { localStorage.setItem(stateKey(), b64(gba.saveState())); toast('已即時存檔'); }
+  try { localStorage.setItem(stateKey(), b64(emu.saveState())); toast('已即時存檔'); }
   catch (e) { toast('即時存檔失敗(儲存空間不足?)'); }
 }
 function loadState() {
   if (!loaded) return toast('請先載入遊戲');
   const s = localStorage.getItem(stateKey()); if (!s) return toast('沒有即時存檔');
-  try { gba.loadState(unb64(s)); toast('已讀取即時存檔'); } catch (e) { toast('讀取失敗'); gba.reset(); }
+  try { emu.loadState(unb64(s)); toast('已讀取即時存檔'); } catch (e) { toast('讀取失敗'); emu.reset(); }
 }
 $('#btnSaveState').addEventListener('click', () => { saveState(); });
 $('#btnLoadState').addEventListener('click', () => { loadState(); $('#dlgSet').close(); });
 $('#btnExpSav').addEventListener('click', () => {
   if (!loaded) return toast('請先載入遊戲');
-  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([gba.getSave()], { type: 'application/octet-stream' }));
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([emu.getSave()], { type: 'application/octet-stream' }));
   a.download = (romName.textContent.split(' · ')[0] || 'game').trim() + '.sav'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 });
 $('#btnImpSav').addEventListener('click', () => { if (!loaded) return toast('請先載入遊戲'); $('#savFile').click(); });
 $('#savFile').addEventListener('change', async (e) => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
-  gba.loadSave(new Uint8Array(await f.arrayBuffer())); gba.saveDirty = true; flushSave(); gba.reset(); toast('已匯入存檔並重新啟動'); $('#dlgSet').close();
+  emu.loadSave(new Uint8Array(await f.arrayBuffer())); emu.saveDirty = true; flushSave(); emu.reset(); toast('已匯入存檔並重新啟動'); $('#dlgSet').close();
 });
 
 /* ---------- input ---------- */
 const KEY = { a: 1, b: 2, select: 4, start: 8, right: 16, left: 32, up: 64, down: 128, r: 256, l: 512 };
 const KB = { KeyX: 'a', KeyZ: 'b', Enter: 'start', ShiftRight: 'select', ShiftLeft: 'select', Backspace: 'select', ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', KeyA: 'l', KeyS: 'r' };
 let kbBits = 0, gpBits = 0, touchBits = 0, lastBits = -1;
-function pushKeys() { const b = kbBits | gpBits | touchBits; if (b !== lastBits) { lastBits = b; gba.setKeys(b); } }
+function pushKeys() { const b = kbBits | gpBits | touchBits; if (b !== lastBits) { lastBits = b; emu.setKeys(b); } }
 addEventListener('keydown', (e) => {
   if (e.target.closest && e.target.closest('dialog[open]')) return;
   if (e.code in KB) { kbBits |= KEY[KB[e.code]]; pushKeys(); e.preventDefault(); return; }
@@ -1937,12 +2641,12 @@ function loop(now) {
   acc += dt * sp;
   let n = 0; const maxF = 8;
   while (acc >= FRAME_MS && n < maxF) {
-    gba.skipRender = acc - FRAME_MS >= FRAME_MS && n < maxF - 1;
-    try { gba.runFrame(); } catch (err) { console.error(err); paused = true; updatePauseBtn(); toast('模擬器發生錯誤:' + err.message, 4000); break; }
+    emu.skipRender = acc - FRAME_MS >= FRAME_MS && n < maxF - 1;
+    try { emu.runFrame(); } catch (err) { console.error(err); paused = true; updatePauseBtn(); toast('模擬器發生錯誤:' + err.message, 4000); break; }
     acc -= FRAME_MS; n++;
   }
   if (acc > FRAME_MS * maxF) acc = 0;
-  if (sp !== 1) { gba.ar = gba.aw; }
+  if (sp !== 1) { emu.ar = emu.aw; }
   if (n) {
     ctx.putImageData(img, 0, 0);
     fpsFrames += n;
@@ -1951,7 +2655,7 @@ function loop(now) {
 }
 requestAnimationFrame(loop);
 applySettings();
-window.__gba = gba;   // debugging aid
+Object.defineProperty(window, "__gba", { get: () => emu }); window.__gb = gb;
 })();
 </script>
 </body>
